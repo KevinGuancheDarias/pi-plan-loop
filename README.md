@@ -1,5 +1,8 @@
 # pi-plan-loop
 
+> **Disclaimer:** This project was AI vibe-coded with Qwen 4. Expect rough edges;
+> review the code before trusting it with anything important.
+
 A Pi extension that puts the main agent into a **plan → approve → implement → review**
 coding loop, orchestrated with the [`@tintinweb/pi-subagents`](https://www.npmjs.com/package/@tintinweb/pi-subagents)
 extension (requires its `SubagentWorkflow` tool).
