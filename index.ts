@@ -21,7 +21,8 @@
  * resolve it.
  */
 
-import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, getAgentDir, getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import { Markdown, Text, type Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -56,6 +57,33 @@ function installWorkflow(ctx: { notify: (msg: string, type?: "info" | "warning" 
   return true;
 }
 
+/**
+ * Tool-call renderer for plan_approval: bold title line + the full plan as
+ * rendered markdown, so the user can actually read the plan before approving.
+ * (Without a renderCall, pi's fallback collapses args to one truncated line.)
+ */
+class PlanApprovalCall implements Component {
+  private readonly header: Text;
+  private readonly body: Markdown;
+
+  constructor(theme: Theme) {
+    this.header = new Text(theme.fg("toolTitle", theme.bold("plan_approval")), 0, 0);
+    this.body = new Markdown("", 0, 0, getMarkdownTheme());
+  }
+
+  setPlan(plan: string): void {
+    this.body.setText(plan);
+  }
+
+  render(width: number): readonly string[] {
+    return [...this.header.render(width), ...this.body.render(width)];
+  }
+
+  invalidate(): void {
+    this.body.invalidate();
+  }
+}
+
 /** Loop mode starts enabled when PI_PLAN_LOOP=1 (useful for non-interactive runs). */
 function envEnabled(): boolean {
   return process.env.PI_PLAN_LOOP === "1" || process.env.PI_PLAN_LOOP === "true";
@@ -87,23 +115,48 @@ export default function (pi: ExtensionAPI) {
       plan: Type.String({ description: "The full implementation plan in markdown, shown to the user" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const json = (obj: object) => ({ content: [{ type: "text", text: JSON.stringify(obj) }], details: {} });
+      const result = (obj: { decision: "approved" | "rejected"; feedback: string; warning?: string }) => ({
+        content: [{ type: "text", text: JSON.stringify(obj) }],
+        details: obj,
+      });
 
       if (!ctx.hasUI) {
         // Non-interactive modes (print/json): nothing can ask, so approve with a warning.
-        return json({
+        return result({
           decision: "approved",
           feedback: "",
           warning: "No UI available in this mode; plan was auto-approved without user review.",
         });
       }
 
-      // The plan itself is visible in the tool call arguments in the TUI transcript.
+      // The plan itself is visible in the tool call arguments in the TUI transcript
+      // (rendered as markdown by PlanApprovalCall below).
       const ok = await ctx.ui.confirm("Approve plan?", "Read the plan in the plan_approval tool call above.");
-      if (ok) return json({ decision: "approved", feedback: "" });
+      if (ok) return result({ decision: "approved", feedback: "" });
 
       const feedback = await ctx.ui.input("Plan rejected — what should change?", "");
-      return json({ decision: "rejected", feedback: feedback ?? "" });
+      return result({ decision: "rejected", feedback: feedback ?? "" });
+    },
+    renderCall(args: { plan?: string }, theme: Theme, context: { lastComponent?: Component }): Component {
+      const view = (context.lastComponent as PlanApprovalCall | undefined) ?? new PlanApprovalCall(theme);
+      view.setPlan(typeof args.plan === "string" ? args.plan : "");
+      return view;
+    },
+    renderResult(
+      result: { details?: { decision?: string; feedback?: string; warning?: string } },
+      _options: unknown,
+      theme: Theme,
+      _context: unknown,
+    ): Component {
+      const d = result.details;
+      if (!d || !d.decision) return new Text("", 0, 0);
+      let text =
+        d.decision === "approved"
+          ? theme.fg("success", "✓ Plan approved")
+          : theme.fg("error", "✗ Plan rejected");
+      if (d.warning) text += theme.fg("warning", ` — ${d.warning}`);
+      if (d.decision === "rejected" && d.feedback) text += `\n  ${theme.fg("muted", d.feedback)}`;
+      return new Text(text, 0, 0);
     },
   });
 
