@@ -93,106 +93,57 @@ const PT_REQUEST_CHANNEL = "pi-tether:request";
 const PT_RESPONSE_CHANNEL = "pi-tether:response";
 const PT_CANCEL_CHANNEL = "pi-tether:cancel";
 const PT_PROTOCOL_VERSION = 1;
-/** No bridge answer within this window → assume PiTether isn't loaded. */
-const PT_PROBE_MS = 400;
 
-/** The bridge's answer to a ui.confirm request. */
-interface RemoteConfirmAnswer {
-  ok: boolean;
-  /** The clicked button id; null when cancelled / timed out / refused. */
-  actionId: string | null;
-}
+/** The bridge's answer to a UI request (ui.confirm / ui.input). */
+type RemoteAnswer =
+  | { feature: "ui.confirm"; actionId: string | null }
+  | { feature: "ui.input"; text: string | null };
 
 /**
- * Mirror a confirmation to PiTether remote clients (first-party protocol).
- * Resolves with the bridge's answer, or null when no bridge answered within
- * PT_PROBE_MS (PiTether not loaded in this session — behave like before).
+ * Mirror a first-party UI request (ui.confirm / ui.input) to the PiTether
+ * remote clients. The promise resolves ONLY on a real answer or an explicit
+ * refusal — silence means "nobody has answered yet" (no bridge, no clients,
+ * or a human is still thinking) and is NEVER a fallback signal: the native
+ * dialog races it and whichever side settles first wins. `cancel()` drops
+ * the listener and asks the bridge to close any client-side modal, so a
+ * settled prompt never leaves a stale modal behind.
  */
-function requestRemoteConfirm(
+function remoteRequest(
   pi: ExtensionAPI,
   requestId: string,
-  caption: string,
-): Promise<RemoteConfirmAnswer | null> {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (value: RemoteConfirmAnswer | null): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(probe);
-      off();
-      resolve(value);
-    };
-    const probe = setTimeout(() => finish(null), PT_PROBE_MS);
-    const off = pi.events.on(PT_RESPONSE_CHANNEL, (data) => {
+  feature: "ui.confirm" | "ui.input",
+  payload: Record<string, unknown>,
+): { promise: Promise<RemoteAnswer | null>; cancel(): void } {
+  let off: () => void = () => {};
+  const promise = new Promise<RemoteAnswer | null>((resolve) => {
+    off = pi.events.on(PT_RESPONSE_CHANNEL, (data) => {
       const res = data as
-        | { id?: unknown; ok?: unknown; payload?: { actionId?: unknown } }
+        | { id?: unknown; ok?: unknown; payload?: { actionId?: unknown; text?: unknown } }
         | null;
       if (!res || res.id !== requestId) return;
-      finish({
-        ok: res.ok === true,
-        actionId: typeof res.payload?.actionId === "string" ? res.payload.actionId : null,
-      });
-    });
-    pi.events.emit(PT_REQUEST_CHANNEL, {
-      v: PT_PROTOCOL_VERSION,
-      id: requestId,
-      feature: "ui.confirm",
-      payload: {
-        title: "Approve plan?",
-        caption,
-        actions: [
-          { id: "approve", label: "Yes, approve", kind: "primary" },
-          { id: "reject", label: "No, reject", kind: "danger" },
-        ],
-      },
-    });
-  });
-}
-
-/** Tell the bridge to close a pending modal (the terminal answered first). */
-function cancelRemoteConfirm(pi: ExtensionAPI, requestId: string): void {
-  pi.events.emit(PT_CANCEL_CHANNEL, { v: PT_PROTOCOL_VERSION, id: requestId });
-}
-
-/**
- * Mirror a free-text input request (ui.input) to PiTether remote clients.
- * Resolves with the bridge's answer, or null when no bridge answered within
- * PT_PROBE_MS (PiTether not loaded / no clients yet — the native dialog
- * decides).
- */
-function requestRemoteInput(
-  pi: ExtensionAPI,
-  requestId: string,
-  title: string,
-  placeholder: string,
-): Promise<{ ok: boolean; text: string | null } | null> {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (value: { ok: boolean; text: string | null } | null): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(probe);
       off();
-      resolve(value);
-    };
-    const probe = setTimeout(() => finish(null), PT_PROBE_MS);
-    const off = pi.events.on(PT_RESPONSE_CHANNEL, (data) => {
-      const res = data as
-        | { id?: unknown; ok?: unknown; payload?: { text?: unknown } }
-        | null;
-      if (!res || res.id !== requestId) return;
-      finish({
-        ok: res.ok === true,
-        text: typeof res.payload?.text === "string" ? res.payload.text : null,
-      });
-    });
-    pi.events.emit(PT_REQUEST_CHANNEL, {
-      v: PT_PROTOCOL_VERSION,
-      id: requestId,
-      feature: "ui.input",
-      payload: { title, placeholder },
+      if (res.ok !== true) {
+        resolve(null); // explicit refusal (invalid / duplicate): native decides
+        return;
+      }
+      resolve(
+        feature === "ui.confirm"
+          ? {
+              feature,
+              actionId: typeof res.payload?.actionId === "string" ? res.payload.actionId : null,
+            }
+          : { feature, text: typeof res.payload?.text === "string" ? res.payload.text : null },
+      );
     });
   });
+  pi.events.emit(PT_REQUEST_CHANNEL, { v: PT_PROTOCOL_VERSION, id: requestId, feature, payload });
+  return {
+    promise,
+    cancel: () => {
+      off();
+      pi.events.emit(PT_CANCEL_CHANNEL, { v: PT_PROTOCOL_VERSION, id: requestId });
+    },
+  };
 }
 
 /** Loop mode starts enabled when PI_PLAN_LOOP=1 (useful for non-interactive runs). */
@@ -258,29 +209,37 @@ export default function (pi: ExtensionAPI) {
       // exactly like before.
       const requestId = `planloop:approve:${toolCallId}`;
       const controller = new AbortController();
-      const remote = requestRemoteConfirm(pi, requestId, planOf(params));
+      const remote = remoteRequest(pi, requestId, "ui.confirm", {
+        title: "Approve plan?",
+        caption: planOf(params),
+        actions: [
+          { id: "approve", label: "Yes, approve", kind: "primary" },
+          { id: "reject", label: "No, reject", kind: "danger" },
+        ],
+      });
       const native = ctx.ui.confirm("Approve plan?", "Read the plan in the plan_approval tool call above.", {
         signal: controller.signal,
       });
 
+      // No probe timeout: silence is not an answer. The race stays live as
+      // long as neither side has settled, so a phone answer that arrives
+      // seconds later still wins and still closes the native dialog.
       const winner = await Promise.race([
-        remote.then((r) => ({ src: "remote" as const, r })),
+        remote.promise.then((r) => ({ src: "remote" as const, r })),
         native.then((ok) => ({ src: "native" as const, ok })),
       ]);
 
       let ok: boolean;
-      if (winner.src === "remote" && winner.r && winner.r.ok && winner.r.actionId !== null) {
+      if (winner.src === "remote" && winner.r) {
         // The phone answered: close the native dialog, first answer wins.
         ok = winner.r.actionId === "approve";
         controller.abort();
       } else {
-        // The terminal decides (it answered first, or the bridge was
-        // unreachable / had no clients / the phone cancelled). Either way
-        // the approval is no longer pending remotely: cancel so a modal a
-        // late-joining client would snapshot never outlives the prompt.
+        // The terminal decided (native won, or the bridge refused).
         ok = winner.src === "native" ? winner.ok : await native;
-        cancelRemoteConfirm(pi, requestId);
       }
+      // Whatever happened, no stale web modal may outlive the prompt.
+      remote.cancel();
 
       if (ok) return result({ decision: "approved", feedback: "" });
 
@@ -288,30 +247,30 @@ export default function (pi: ExtensionAPI) {
       // race pattern as the approval. Phone cancel = "no reason given".
       const fbId = `planloop:feedback:${toolCallId}`;
       const fbController = new AbortController();
-      const fbRemote = requestRemoteInput(
-        pi,
-        fbId,
-        "Plan rejected — what should change?",
-        "Type a reason (optional)…",
-      );
+      const fbRemote = remoteRequest(pi, fbId, "ui.input", {
+        title: "Plan rejected — what should change?",
+        placeholder: "Type a reason (optional)…",
+      });
       const fbNative = ctx.ui.input("Plan rejected — what should change?", "", {
         signal: fbController.signal,
       });
       const fbWinner = await Promise.race([
-        fbRemote.then((r) => ({ src: "remote" as const, r })),
+        fbRemote.promise.then((r) => ({ src: "remote" as const, r })),
         fbNative.then((v) => ({ src: "native" as const, v })),
       ]);
       let feedback: string;
-      if (fbWinner.src === "remote" && fbWinner.r && fbWinner.r.ok === true) {
-        feedback = typeof fbWinner.r.text === "string" ? fbWinner.r.text : "";
-        fbController.abort(); // close the native input: phone answered
+      if (fbWinner.src === "remote" && fbWinner.r) {
+        // The phone answered (or cancelled = "no reason"): close the native
+        // input, first answer wins.
+        feedback = fbWinner.r.text ?? "";
+        fbController.abort();
       } else if (fbWinner.src === "native") {
         feedback = fbWinner.v ?? "";
       } else {
         feedback = (await fbNative) ?? "";
       }
-      // The approval is settled: never leave a stale feedback modal behind.
-      cancelRemoteConfirm(pi, fbId);
+      // The prompt is settled: never leave a stale feedback modal behind.
+      fbRemote.cancel();
       return result({ decision: "rejected", feedback });
     },
     renderCall(args: { plan?: string }, theme: Theme, context: { lastComponent?: Component }): Component {
