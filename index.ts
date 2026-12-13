@@ -229,23 +229,18 @@ export default function (pi: ExtensionAPI) {
 
       let ok: boolean;
       let skipFeedback = false;
-      if (winner.src === "remote" && winner.r) {
-        if (winner.r.ok && winner.r.actionId !== null) {
-          // The phone answered: close the native dialog, first answer wins.
-          ok = winner.r.actionId === "approve";
-          controller.abort();
-          // The phone cannot type rejection feedback (no ui.input yet).
-          skipFeedback = !ok;
-        } else {
-          // no_client or a phone-side cancel: let the terminal decide.
-          ok = await native;
-        }
-      } else if (winner.src === "remote") {
-        // Probe timed out: no bridge loaded; the native dialog decides.
-        ok = await native;
+      if (winner.src === "remote" && winner.r && winner.r.ok && winner.r.actionId !== null) {
+        // The phone answered: close the native dialog, first answer wins.
+        ok = winner.r.actionId === "approve";
+        controller.abort();
+        // The phone cannot type rejection feedback (no ui.input yet).
+        skipFeedback = !ok;
       } else {
-        // The terminal answered first: close the phone modal.
-        ok = winner.ok;
+        // The terminal decides (it answered first, or the bridge was
+        // unreachable / had no clients / the phone cancelled). Either way
+        // the approval is no longer pending remotely: cancel so a modal a
+        // late-joining client would snapshot never outlives the prompt.
+        ok = winner.src === "native" ? winner.ok : await native;
         cancelRemoteConfirm(pi, requestId);
       }
 
