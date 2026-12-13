@@ -84,9 +84,86 @@ class PlanApprovalCall implements Component {
   }
 }
 
+// ---- PiTether first-party interop protocol (pi-tether:* on pi.events) ----
+// Canonical spec + types: the PiTether repo's `bridge/src/firstparty/`.
+// The vocabulary is inlined here because extensions never import across
+// module roots (the bridge has zero runtime deps and a separate install).
+
+const PT_REQUEST_CHANNEL = "pi-tether:request";
+const PT_RESPONSE_CHANNEL = "pi-tether:response";
+const PT_CANCEL_CHANNEL = "pi-tether:cancel";
+const PT_PROTOCOL_VERSION = 1;
+/** No bridge answer within this window → assume PiTether isn't loaded. */
+const PT_PROBE_MS = 400;
+
+/** The bridge's answer to a ui.confirm request. */
+interface RemoteConfirmAnswer {
+  ok: boolean;
+  /** The clicked button id; null when cancelled / timed out / refused. */
+  actionId: string | null;
+}
+
+/**
+ * Mirror a confirmation to PiTether remote clients (first-party protocol).
+ * Resolves with the bridge's answer, or null when no bridge answered within
+ * PT_PROBE_MS (PiTether not loaded in this session — behave like before).
+ */
+function requestRemoteConfirm(
+  pi: ExtensionAPI,
+  requestId: string,
+  caption: string,
+): Promise<RemoteConfirmAnswer | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value: RemoteConfirmAnswer | null): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(probe);
+      off();
+      resolve(value);
+    };
+    const probe = setTimeout(() => finish(null), PT_PROBE_MS);
+    const off = pi.events.on(PT_RESPONSE_CHANNEL, (data) => {
+      const res = data as
+        | { id?: unknown; ok?: unknown; payload?: { actionId?: unknown } }
+        | null;
+      if (!res || res.id !== requestId) return;
+      finish({
+        ok: res.ok === true,
+        actionId: typeof res.payload?.actionId === "string" ? res.payload.actionId : null,
+      });
+    });
+    pi.events.emit(PT_REQUEST_CHANNEL, {
+      v: PT_PROTOCOL_VERSION,
+      id: requestId,
+      feature: "ui.confirm",
+      payload: {
+        title: "Approve plan?",
+        caption,
+        actions: [
+          { id: "approve", label: "Yes, approve", kind: "primary" },
+          { id: "reject", label: "No, reject", kind: "danger" },
+        ],
+      },
+    });
+  });
+}
+
+/** Tell the bridge to close a pending modal (the terminal answered first). */
+function cancelRemoteConfirm(pi: ExtensionAPI, requestId: string): void {
+  pi.events.emit(PT_CANCEL_CHANNEL, { v: PT_PROTOCOL_VERSION, id: requestId });
+}
+
 /** Loop mode starts enabled when PI_PLAN_LOOP=1 (useful for non-interactive runs). */
 function envEnabled(): boolean {
   return process.env.PI_PLAN_LOOP === "1" || process.env.PI_PLAN_LOOP === "true";
+}
+
+/** The plan markdown for the remote modal caption (lenient on the arg). */
+function planOf(params: { plan?: unknown }): string {
+  return typeof params.plan === "string" && params.plan.length > 0
+    ? params.plan
+    : "(no plan provided)";
 }
 
 export default function (pi: ExtensionAPI) {
@@ -114,7 +191,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       plan: Type.String({ description: "The full implementation plan in markdown, shown to the user" }),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
       const result = (obj: { decision: "approved" | "rejected"; feedback: string; warning?: string }) => ({
         content: [{ type: "text", text: JSON.stringify(obj) }],
         details: obj,
@@ -131,11 +208,53 @@ export default function (pi: ExtensionAPI) {
 
       // The plan itself is visible in the tool call arguments in the TUI transcript
       // (rendered as markdown by PlanApprovalCall below).
-      const ok = await ctx.ui.confirm("Approve plan?", "Read the plan in the plan_approval tool call above.");
+      //
+      // PiTether first-party protocol: ALSO mirror the approval as a modal on
+      // remote clients (pi-tether:request / :response). Both places show it;
+      // first answer wins — the phone answering first closes the native
+      // dialog, the terminal answering first closes the phone modal. Without
+      // a PiTether bridge in the session (probe times out) this behaves
+      // exactly like before.
+      const requestId = `planloop:approve:${toolCallId}`;
+      const controller = new AbortController();
+      const remote = requestRemoteConfirm(pi, requestId, planOf(params));
+      const native = ctx.ui.confirm("Approve plan?", "Read the plan in the plan_approval tool call above.", {
+        signal: controller.signal,
+      });
+
+      const winner = await Promise.race([
+        remote.then((r) => ({ src: "remote" as const, r })),
+        native.then((ok) => ({ src: "native" as const, ok })),
+      ]);
+
+      let ok: boolean;
+      let skipFeedback = false;
+      if (winner.src === "remote" && winner.r) {
+        if (winner.r.ok && winner.r.actionId !== null) {
+          // The phone answered: close the native dialog, first answer wins.
+          ok = winner.r.actionId === "approve";
+          controller.abort();
+          // The phone cannot type rejection feedback (no ui.input yet).
+          skipFeedback = !ok;
+        } else {
+          // no_client or a phone-side cancel: let the terminal decide.
+          ok = await native;
+        }
+      } else if (winner.src === "remote") {
+        // Probe timed out: no bridge loaded; the native dialog decides.
+        ok = await native;
+      } else {
+        // The terminal answered first: close the phone modal.
+        ok = winner.ok;
+        cancelRemoteConfirm(pi, requestId);
+      }
+
       if (ok) return result({ decision: "approved", feedback: "" });
 
-      const feedback = await ctx.ui.input("Plan rejected — what should change?", "");
-      return result({ decision: "rejected", feedback: feedback ?? "" });
+      const feedback = skipFeedback
+        ? ""
+        : (await ctx.ui.input("Plan rejected — what should change?", "")) ?? "";
+      return result({ decision: "rejected", feedback });
     },
     renderCall(args: { plan?: string }, theme: Theme, context: { lastComponent?: Component }): Component {
       const view = (context.lastComponent as PlanApprovalCall | undefined) ?? new PlanApprovalCall(theme);
