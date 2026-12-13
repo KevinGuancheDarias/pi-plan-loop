@@ -154,6 +154,47 @@ function cancelRemoteConfirm(pi: ExtensionAPI, requestId: string): void {
   pi.events.emit(PT_CANCEL_CHANNEL, { v: PT_PROTOCOL_VERSION, id: requestId });
 }
 
+/**
+ * Mirror a free-text input request (ui.input) to PiTether remote clients.
+ * Resolves with the bridge's answer, or null when no bridge answered within
+ * PT_PROBE_MS (PiTether not loaded / no clients yet — the native dialog
+ * decides).
+ */
+function requestRemoteInput(
+  pi: ExtensionAPI,
+  requestId: string,
+  title: string,
+  placeholder: string,
+): Promise<{ ok: boolean; text: string | null } | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value: { ok: boolean; text: string | null } | null): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(probe);
+      off();
+      resolve(value);
+    };
+    const probe = setTimeout(() => finish(null), PT_PROBE_MS);
+    const off = pi.events.on(PT_RESPONSE_CHANNEL, (data) => {
+      const res = data as
+        | { id?: unknown; ok?: unknown; payload?: { text?: unknown } }
+        | null;
+      if (!res || res.id !== requestId) return;
+      finish({
+        ok: res.ok === true,
+        text: typeof res.payload?.text === "string" ? res.payload.text : null,
+      });
+    });
+    pi.events.emit(PT_REQUEST_CHANNEL, {
+      v: PT_PROTOCOL_VERSION,
+      id: requestId,
+      feature: "ui.input",
+      payload: { title, placeholder },
+    });
+  });
+}
+
 /** Loop mode starts enabled when PI_PLAN_LOOP=1 (useful for non-interactive runs). */
 function envEnabled(): boolean {
   return process.env.PI_PLAN_LOOP === "1" || process.env.PI_PLAN_LOOP === "true";
@@ -228,13 +269,10 @@ export default function (pi: ExtensionAPI) {
       ]);
 
       let ok: boolean;
-      let skipFeedback = false;
       if (winner.src === "remote" && winner.r && winner.r.ok && winner.r.actionId !== null) {
         // The phone answered: close the native dialog, first answer wins.
         ok = winner.r.actionId === "approve";
         controller.abort();
-        // The phone cannot type rejection feedback (no ui.input yet).
-        skipFeedback = !ok;
       } else {
         // The terminal decides (it answered first, or the bridge was
         // unreachable / had no clients / the phone cancelled). Either way
@@ -246,9 +284,34 @@ export default function (pi: ExtensionAPI) {
 
       if (ok) return result({ decision: "approved", feedback: "" });
 
-      const feedback = skipFeedback
-        ? ""
-        : (await ctx.ui.input("Plan rejected — what should change?", "")) ?? "";
+      // Rejected: ask for a reason in BOTH places (first answer wins), same
+      // race pattern as the approval. Phone cancel = "no reason given".
+      const fbId = `planloop:feedback:${toolCallId}`;
+      const fbController = new AbortController();
+      const fbRemote = requestRemoteInput(
+        pi,
+        fbId,
+        "Plan rejected — what should change?",
+        "Type a reason (optional)…",
+      );
+      const fbNative = ctx.ui.input("Plan rejected — what should change?", "", {
+        signal: fbController.signal,
+      });
+      const fbWinner = await Promise.race([
+        fbRemote.then((r) => ({ src: "remote" as const, r })),
+        fbNative.then((v) => ({ src: "native" as const, v })),
+      ]);
+      let feedback: string;
+      if (fbWinner.src === "remote" && fbWinner.r && fbWinner.r.ok === true) {
+        feedback = typeof fbWinner.r.text === "string" ? fbWinner.r.text : "";
+        fbController.abort(); // close the native input: phone answered
+      } else if (fbWinner.src === "native") {
+        feedback = fbWinner.v ?? "";
+      } else {
+        feedback = (await fbNative) ?? "";
+      }
+      // The approval is settled: never leave a stale feedback modal behind.
+      cancelRemoteConfirm(pi, fbId);
       return result({ decision: "rejected", feedback });
     },
     renderCall(args: { plan?: string }, theme: Theme, context: { lastComponent?: Component }): Component {
