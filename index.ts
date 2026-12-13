@@ -163,24 +163,34 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("planloop", {
     description: "Toggle the plan → approve → implement → review coding loop (/planloop on|off)",
     handler: async (args, ctx) => {
+      // Mirror UI notices to remote clients: the PiTether bridge turns any
+      // custom message whose customType ends in "-notice" into an ephemeral
+      // toast (filtered from the LLM context by the bridge).
+      const notice = (text: string, level: "info" | "warning" | "error" = "info") => {
+        ctx.ui.notify(text, level);
+        pi.sendMessage(
+          { customType: "planloop-notice", content: text, display: true, details: { level } },
+          { triggerTurn: false },
+        );
+      };
+
       const arg = (args || "").trim().toLowerCase();
       if (arg === "on") enabled = true;
       else if (arg === "off") enabled = false;
       else {
-        ctx.ui.notify("Usage: /planloop on | /planloop off", "info");
+        notice("Usage: /planloop on | /planloop off");
         return;
       }
 
       if (enabled) {
         installWorkflow(ctx.ui);
         ctx.ui.setStatus("planloop", "plan-loop: on");
-        ctx.ui.notify(
+        notice(
           "Plan-loop mode ON — coding tasks now go through plan → approval → implement/review subagent loop.",
-          "info",
         );
       } else {
         ctx.ui.setStatus("planloop", undefined);
-        ctx.ui.notify("Plan-loop mode OFF.", "info");
+        notice("Plan-loop mode OFF.");
       }
     },
   });
